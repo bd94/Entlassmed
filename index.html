@@ -25,7 +25,13 @@ Bitte keine Patientenidentifikatoren einfügen und das Ergebnis vor Übernahme p
 
 <button id="copyTable">Als Tabelle kopieren (für Word)</button>
 <button id="copyText">Als Text kopieren (Monospace)</button>
+<br><br>
+<button id="copyTabs">Mit Tabs kopieren</button>
+<label>Schrift: <select id="font"><option value="p">Proportional (Standard-Textfeld)</option><option value="m">Monospace</option></select></label>
+<label>Tabbreite: <input id="tabw" type="number" min="2" max="20" value="8" style="width:4rem"> Leerzeichen</label>
+<br><br>
 <span id="msg"></span>
+<textarea id="manual" readonly style="display:none;margin-top:.5rem;height:10rem;white-space:pre"></textarea>
 
 <script>
 // ---------- Logik (ohne DOM, testbar) ----------
@@ -120,6 +126,47 @@ function toText(groups) {
   return out.join('\n');
 }
 
+// Text mit echten Tabs.
+// Browser-Textfelder: Tabstopp-Abstand = tabW Leerzeichen (CSS tab-size). prop=true rechnet mit Arial-ähnlichen Zeichenbreiten.
+const SPACE_W = 278;
+const AW = { ' ': 278, '.': 278, ',': 278, ':': 278, ';': 278, '/': 278, '-': 333, '(': 333, ')': 333, '*': 389, '+': 584, '=': 584, '%': 889, 'µ': 576, 'ß': 611,
+  a: 556, b: 556, c: 500, d: 556, e: 556, f: 278, g: 556, h: 556, i: 222, j: 222, k: 500, l: 222, m: 833, n: 556, o: 556, p: 556, q: 556, r: 333, s: 500, t: 278, u: 556, v: 500, w: 722, x: 500, y: 500, z: 500,
+  A: 667, B: 667, C: 722, D: 722, E: 667, F: 611, G: 778, H: 722, I: 278, J: 500, K: 667, L: 556, M: 833, N: 722, O: 778, P: 667, Q: 778, R: 722, S: 667, T: 611, U: 722, V: 667, W: 944, X: 667, Y: 667, Z: 611 };
+const charW = (c, prop) => !prop ? SPACE_W : (/[0-9]/.test(c) ? 556 : (AW[c] ?? 556));
+const textW = (s, prop) => [...s].reduce((a, c) => a + charW(c, prop), 0);
+
+function toTabText(groups, tabW, prop) {
+  tabW = Math.max(1, Math.round(tabW) || 8);
+  const T = tabW * SPACE_W;
+  const stopAfter = x => (Math.floor(x / T) + 1) * T;
+  const guard = 0.06 * T;
+  // Proportional: Text nahe einem Tabstopp-Rand bekommt ein Leerzeichen, damit kleine Breitenabweichungen nichts verschieben
+  const safe = s => {
+    if (!prop || !s) return s;
+    const d = textW(s, true) % T;
+    return (d < guard || T - d < guard) ? s + ' ' : s;
+  };
+  const all = groups.flatMap(g => g.rows);
+  const t1 = stopAfter(Math.max(0, ...all.map(r => textW(safe(r.name), prop))));
+  const t2 = t1 + stopAfter(Math.max(0, ...all.map(r => textW(safe(r.dose), prop))));
+  const line = (a, b, c) => {
+    a = safe(a); b = safe(b);
+    let s = a, pos = textW(a, prop);
+    const tab = target => { do { pos = stopAfter(pos); s += '\t'; } while (pos < target); };
+    tab(t1); s += b; pos += textW(b, prop);
+    tab(t2); s += c;
+    return s;
+  };
+  const labels = headLabels(groups);
+  const out = [];
+  groups.forEach((g, i) => {
+    if (i) out.push('');
+    out.push(line(g.title + ':', '', labels[i]).replace(/\t+$/, ''));
+    g.rows.forEach(r => out.push(line(r.name, r.dose, r.time)));
+  });
+  return out.join('\n');
+}
+
 const h = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 function toHtmlTable(groups) {
@@ -148,7 +195,24 @@ if (typeof document !== 'undefined') {
   }
   $('in').addEventListener('input', update);
 
+  // Fallback für Umgebungen ohne Clipboard-API (iframe-Vorschau, ältere Browser, Klinik-Policies)
+  function legacyCopy(html, text) {
+    const el = document.createElement(html ? 'div' : 'textarea');
+    if (html) { el.contentEditable = 'true'; el.innerHTML = html; } else { el.value = text; }
+    el.style.cssText = 'position:fixed;top:0;left:0;opacity:0;white-space:pre;';
+    document.body.appendChild(el);
+    const sel = window.getSelection();
+    if (html) { const r = document.createRange(); r.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(r); }
+    else { el.focus(); el.select(); }
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    document.body.removeChild(el);
+    sel.removeAllRanges();
+    return ok;
+  }
+
   async function copy(html, text) {
+    $('manual').style.display = 'none';
     try {
       if (html && window.ClipboardItem) {
         await navigator.clipboard.write([new ClipboardItem({
@@ -159,12 +223,17 @@ if (typeof document !== 'undefined') {
         await navigator.clipboard.writeText(text);
       }
       $('msg').textContent = 'Kopiert ✓';
-    } catch (e) {
-      $('msg').textContent = 'Kopieren fehlgeschlagen – Text bitte manuell markieren.';
-    }
+      return;
+    } catch (e) { /* weiter mit Fallback */ }
+    if (legacyCopy(html, text)) { $('msg').textContent = 'Kopiert ✓'; return; }
+    // Letzter Ausweg: Text markiert anzeigen, dann Strg+C
+    const m = $('manual');
+    m.value = text; m.style.display = 'block'; m.focus(); m.select();
+    $('msg').textContent = 'Automatisches Kopieren nicht möglich – Text ist markiert, bitte Strg+C drücken.';
   }
   $('copyTable').onclick = () => copy(toHtmlTable(current.groups), toText(current.groups));
   $('copyText').onclick = () => copy(null, toText(current.groups));
+  $('copyTabs').onclick = () => copy(null, toTabText(current.groups, +$('tabw').value, $('font').value === 'p'));
 }
 </script>
 </body>
