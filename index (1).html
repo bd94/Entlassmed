@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Medikation für Entlassbrief</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; }
+  textarea { width: 100%; height: 14rem; font-family: ui-monospace, Consolas, monospace; font-size: 13px; box-sizing: border-box; }
+  pre { background: #f4f4f4; padding: 1rem; overflow-x: auto; font-size: 14px; min-height: 3rem; }
+  button { padding: .5rem 1rem; margin-right: .5rem; cursor: pointer; }
+  #warn { color: #b00020; white-space: pre-wrap; margin: .5rem 0; }
+  small { color: #555; }
+</style>
+</head>
+<body>
+<h1>Medikation für Entlassbrief</h1>
+<p><small>KIS-Medikationsausgabe einfügen. Alles läuft lokal im Browser, es werden keine Daten gesendet.
+Bitte keine Patientenidentifikatoren einfügen und das Ergebnis vor Übernahme prüfen.</small></p>
+
+<textarea id="in" placeholder="KIS-Medikation hier einfügen …" spellcheck="false"></textarea>
+
+<div id="warn"></div>
+<pre id="out"></pre>
+
+<button id="copyTable">Als Tabelle kopieren (für Word)</button>
+<button id="copyText">Als Text kopieren (Monospace)</button>
+<span id="msg"></span>
+
+<script>
+// ---------- Logik (ohne DOM, testbar) ----------
+// Applikationswege: Schlüssel = Schreibweise ohne Punkte (toleriert "p.o" und "p.o.")
+const ROUTE_MAP = { iv: 'i.v.', sc: 's.c.', im: 'i.m.', po: 'p.o.', sl: 's.l.', inh: 'inh.', rekt: 'rekt.', top: 'top.' };
+// Unterüberschriften im KIS, die einen Weg bedeuten
+const HEADER_ROUTE = { ...ROUTE_MAP, oral: 'p.o.', intravenös: 'i.v.', intravenoes: 'i.v.', subkutan: 's.c.' };
+const PERFUSOR = 'Perfusoren';
+const ENTERAL = 'Enterale Ernährung';
+const ORDER = ['i.v.', PERFUSOR, 's.c.', 'i.m.', 'p.o.', 's.l.', 'inh.', 'rekt.', 'top.', ENTERAL];
+
+const routeKey = s => s.toLowerCase().replace(/\./g, '');
+const ROUTE_RE = Object.keys(ROUTE_MAP).map(k => k.split('').join('\\.?') + '\\.?').join('|');
+const TAIL = '\\s*Zeiten:\\s*(.*?)\\s*(?:Zusatz:\\s*(.*?))?[,\\s]*$';
+
+// Name  Weg  Dosis  Zeiten:...
+const DRUG = new RegExp('^(.+?)\\s+(' + ROUTE_RE + ')\\s+(.*?)' + TAIL, 'i');
+// Name  in <Einheit> <Zahl>  Zeiten:...   (ohne Weg, z.B. "Tadalafil in mg 40")
+const DRUG_NOROUTE = new RegExp('^(.+?)\\s+in\\s+([^\\s\\d]\\S*)\\s+([\\d.,]+)' + TAIL, 'i');
+// Name  in <Einheit> <Menge> in <Vol>ml  <Rate>ml/h  [<Zahl>/kg/min]  [*]
+const PERF = /^(.+?)\s+in\s+(\S+)\s+([\d.,]+)\s+in\s+([\d.,]+)\s*ml\s+([\d.,]+)\s*ml\/h(?:\s+([\d.,]+)\s*\/\s*(\S+))?[\s*,]*$/i;
+// Name  <Menge>ml  <Rate>ml/h
+const ENT = /^(.+?)\s+([\d.,]+)\s*ml\s+([\d.,]+)\s*ml\/h[,\s]*$/i;
+
+const normalize = s => s.replace(/[\t ]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+
+function formatDose(d) {
+  d = d.replace(/\s+in\s+.*$/i, '').trim();            // "600mg in 300ml" -> "600mg"
+  const m = d.match(/^([\d.,\/]+)\s*(\S.*)?$/);        // "7500I.E." -> "7500 I.E."
+  return m ? (m[2] ? m[1] + ' ' + m[2] : m[1]) : d;
+}
+const formatExtra = z => z.replace(/(\d)\s*h\b/g, '$1 h');   // "1-2h" -> "1-2 h"
+const joinTime = (t, z) => [t, z ? formatExtra(z) : ''].filter(Boolean).join(' ');
+
+function parse(input) {
+  const rows = [], unparsed = [];
+  let section = '', subRoute = null;
+  for (const raw of input.split(/\r?\n/)) {
+    const line = normalize(raw);
+    if (!line) continue;
+
+    // Überschriften
+    if (/:$/.test(line) && !/Zeiten:/i.test(line)) {
+      const title = line.replace(/\s*:$/, '');
+      const r = HEADER_ROUTE[routeKey(title)];
+      if (r) { section = ''; subRoute = r; }          // "s.c.:" / "oral:" -> Weg-Unterüberschrift
+      else { section = title; subRoute = null; }      // "Perfusoren:", "Enterale Ernährung:", ...
+      continue;
+    }
+
+    let m;
+    if ((m = line.match(PERF))) {
+      let rate = m[5] + ' ml/h';
+      if (m[6]) rate += ' (' + m[6] + ' ' + m[2] + '/' + m[7] + ')';
+      rows.push({ group: PERFUSOR, name: m[1], dose: `${m[3]} ${m[2]} in ${m[4]} ml`, time: rate });
+    } else if (/^enteral/i.test(section) && (m = line.match(ENT))) {
+      rows.push({ group: ENTERAL, name: m[1], dose: m[2] + ' ml', time: m[3] + ' ml/h' });
+    } else if ((m = line.match(DRUG))) {
+      rows.push({ group: ROUTE_MAP[routeKey(m[2])], name: m[1], dose: formatDose(m[3]), time: joinTime(m[4], m[5]) });
+    } else if (subRoute && (m = line.match(DRUG_NOROUTE))) {
+      rows.push({ group: subRoute, name: m[1], dose: m[3] + ' ' + m[2], time: joinTime(m[4], m[5]) });
+    } else {
+      unparsed.push(line);
+    }
+  }
+  const groups = ORDER.map(g => ({ title: g, rows: rows.filter(r => r.group === g) })).filter(g => g.rows.length);
+  return { groups, unparsed, count: rows.length };
+}
+
+// Spaltenüberschrift rechts: Perfusoren -> "Laufrate:", Enteral -> keine, sonst einmalig "Zeiten:"
+function headLabels(groups) {
+  let zeiten = false;
+  return groups.map(g => {
+    if (g.title === ENTERAL) return '';
+    if (g.title === PERFUSOR) return 'Laufrate:';
+    if (!zeiten) { zeiten = true; return 'Zeiten:'; }
+    return '';
+  });
+}
+
+function toText(groups) {
+  const all = groups.flatMap(g => g.rows);
+  const nameW = Math.max(0, ...all.map(r => r.name.length)) + 2;
+  const doseW = Math.max(0, ...all.map(r => r.dose.length)) + 2;
+  const labels = headLabels(groups);
+  const out = [];
+  groups.forEach((g, i) => {
+    if (i) out.push('');
+    out.push(((g.title + ':').padEnd(nameW + doseW) + labels[i]).trimEnd());
+    g.rows.forEach(r => out.push((r.name.padEnd(nameW) + r.dose.padEnd(doseW) + r.time).trimEnd()));
+  });
+  return out.join('\n');
+}
+
+const h = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function toHtmlTable(groups) {
+  const td = (t, extra = '') => `<td style="padding:0 28px 0 0;white-space:nowrap;${extra}">${t || '&nbsp;'}</td>`;
+  const labels = headLabels(groups);
+  const rows = [];
+  groups.forEach((g, i) => {
+    if (i) rows.push(`<tr>${td('')}${td('')}${td('')}</tr>`);
+    rows.push(`<tr>${td(h(g.title + ':'), 'font-weight:bold')}${td('')}${td(labels[i], 'font-weight:bold')}</tr>`);
+    g.rows.forEach(r => rows.push(`<tr>${td(h(r.name))}${td(h(r.dose))}${td(h(r.time))}</tr>`));
+  });
+  return `<table style="border-collapse:collapse">${rows.join('')}</table>`;
+}
+
+if (typeof document !== 'undefined') {
+  // ---------- UI ----------
+  const $ = id => document.getElementById(id);
+  let current = { groups: [] };
+
+  function update() {
+    current = parse($('in').value);
+    $('out').textContent = toText(current.groups);
+    $('warn').textContent = current.unparsed.length
+      ? 'Nicht erkannt (bitte manuell prüfen):\n' + current.unparsed.join('\n') : '';
+    $('msg').textContent = current.count ? current.count + ' Einträge erkannt' : '';
+  }
+  $('in').addEventListener('input', update);
+
+  async function copy(html, text) {
+    try {
+      if (html && window.ClipboardItem) {
+        await navigator.clipboard.write([new ClipboardItem({
+          'text/html': new Blob([html], { type: 'text/html' }),
+          'text/plain': new Blob([text], { type: 'text/plain' })
+        })]);
+      } else {
+        await navigator.clipboard.writeText(text);
+      }
+      $('msg').textContent = 'Kopiert ✓';
+    } catch (e) {
+      $('msg').textContent = 'Kopieren fehlgeschlagen – Text bitte manuell markieren.';
+    }
+  }
+  $('copyTable').onclick = () => copy(toHtmlTable(current.groups), toText(current.groups));
+  $('copyText').onclick = () => copy(null, toText(current.groups));
+}
+</script>
+</body>
+</html>
