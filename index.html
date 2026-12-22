@@ -53,6 +53,10 @@ const DRUG = new RegExp('^(.+?)\\s+(' + ROUTE_RE + ')\\s+(.*?)' + TAIL, 'i');
 const DRUG_NOROUTE = new RegExp('^(.+?)\\s+in\\s+([^\\s\\d]\\S*)\\s+([\\d.,]+)' + TAIL, 'i');
 // Name  in <Einheit> <Menge> in <Vol>ml  <Rate>ml/h  [<Zahl>/kg/min]  [*]
 const PERF = /^(.+?)\s+in\s+(\S+)\s+([\d.,]+)\s+in\s+([\d.,]+)\s*ml\s+([\d.,]+)\s*ml\/h(?:\s+([\d.,]+)\s*\/\s*(\S+))?[\s*,]*$/i;
+// Name  Weg  <Volumen>ml+<Rate>ml/h   (z.B. "E 153 i.v. 1000 ml+150ml/h")
+const RATE = new RegExp('^(.+?)\\s+(' + ROUTE_RE + ')\\s+([\\d.,]+)\\s*ml\\s*\\+?\\s*([\\d.,]+)\\s*ml\\/h[,\\s]*$', 'i');
+// Name  Weg  Dosis  <n>stdl.   (Intervall-Gabe ohne "Zeiten:")
+const INTERVAL = new RegExp('^(.+?)\\s+(' + ROUTE_RE + ')\\s+(.*?)\\s+(\\d+)\\s*-?\\s*stdl\\.?[,\\s]*$', 'i');
 // Name  <Menge>ml  <Rate>ml/h
 const ENT = /^(.+?)\s+([\d.,]+)\s*ml\s+([\d.,]+)\s*ml\/h[,\s]*$/i;
 
@@ -63,8 +67,15 @@ function formatDose(d) {
   const m = d.match(/^([\d.,\/]+)\s*(\S.*)?$/);        // "7500I.E." -> "7500 I.E."
   return m ? (m[2] ? m[1] + ' ' + m[2] : m[1]) : d;
 }
+// "8stdl." -> "0:00-8:00-16:00", "6stdl." -> "0:00-6:00-12:00-18:00" (nur wenn n die 24 h teilt)
+function intervalTimes(n) {
+  n = +n;
+  if (!(n >= 1 && n <= 24 && 24 % n === 0)) return n + ' stdl.';
+  return Array.from({ length: 24 / n }, (_, k) => (k * n) + ':00').join('-');
+}
+const normTime = t => { const m = t.match(/^(\d+)\s*-?\s*stdl\.?$/i); return m ? intervalTimes(m[1]) : t; };
 const formatExtra = z => z.replace(/(\d)\s*h\b/g, '$1 h');   // "1-2h" -> "1-2 h"
-const joinTime = (t, z) => [t, z ? formatExtra(z) : ''].filter(Boolean).join(' ');
+const joinTime = (t, z) => [normTime(t), z ? formatExtra(z) : ''].filter(Boolean).join(' ');
 
 function parse(input) {
   const rows = [], unparsed = [];
@@ -76,7 +87,7 @@ function parse(input) {
     // Überschriften
     if (/:$/.test(line) && !/Zeiten:/i.test(line)) {
       const title = line.replace(/\s*:$/, '');
-      const r = HEADER_ROUTE[routeKey(title)];
+      const r = HEADER_ROUTE[routeKey(title)] || (/\s/.test(title) ? ROUTE_MAP[routeKey(title.split(' ').pop())] : null);
       if (r) { section = ''; subRoute = r; }          // "s.c.:" / "oral:" -> Weg-Unterüberschrift
       else { section = title; subRoute = null; }      // "Perfusoren:", "Enterale Ernährung:", ...
       continue;
@@ -89,8 +100,12 @@ function parse(input) {
       rows.push({ group: PERFUSOR, name: m[1], dose: `${m[3]} ${m[2]} in ${m[4]} ml`, time: rate });
     } else if (/^enteral/i.test(section) && (m = line.match(ENT))) {
       rows.push({ group: ENTERAL, name: m[1], dose: m[2] + ' ml', time: m[3] + ' ml/h' });
+    } else if ((m = line.match(RATE))) {
+      rows.push({ group: ROUTE_MAP[routeKey(m[2])], name: m[1], dose: m[3] + ' ml', time: m[4] + ' ml/h', rate: true });
     } else if ((m = line.match(DRUG))) {
       rows.push({ group: ROUTE_MAP[routeKey(m[2])], name: m[1], dose: formatDose(m[3]), time: joinTime(m[4], m[5]) });
+    } else if ((m = line.match(INTERVAL))) {
+      rows.push({ group: ROUTE_MAP[routeKey(m[2])], name: m[1], dose: formatDose(m[3]), time: intervalTimes(m[4]) });
     } else if (subRoute && (m = line.match(DRUG_NOROUTE))) {
       rows.push({ group: subRoute, name: m[1], dose: m[3] + ' ' + m[2], time: joinTime(m[4], m[5]) });
     } else {
@@ -101,13 +116,17 @@ function parse(input) {
   return { groups, unparsed, count: rows.length };
 }
 
-// Spaltenüberschrift rechts: Perfusoren -> "Laufrate:", Enteral -> keine, sonst einmalig "Zeiten:"
+// Spaltenüberschrift rechts: Perfusoren -> "Laufrate:", Enteral -> keine,
+// sonst einmalig an der ersten Gruppe: "Zeiten:", "Laufrate:" oder (gemischt) "Zeiten / Laufraten:"
 function headLabels(groups) {
-  let zeiten = false;
+  const normal = groups.filter(g => g.title !== ENTERAL && g.title !== PERFUSOR).flatMap(g => g.rows);
+  const hasRate = normal.some(r => r.rate), hasTime = normal.some(r => !r.rate);
+  const label = hasRate && hasTime ? 'Zeiten / Laufraten:' : hasRate ? 'Laufrate:' : 'Zeiten:';
+  let shown = false;
   return groups.map(g => {
     if (g.title === ENTERAL) return '';
     if (g.title === PERFUSOR) return 'Laufrate:';
-    if (!zeiten) { zeiten = true; return 'Zeiten:'; }
+    if (!shown) { shown = true; return label; }
     return '';
   });
 }
